@@ -1,306 +1,137 @@
-import mysql from 'mysql2/promise';
+const mysql = require('mysql2/promise');
 
-async function getConnection() {
-  // Buka koneksi ke TiDB Cloud dan otomatis pilih database db_dukcapil2 / DB_NAME
-  const conn = await mysql.createConnection({
-    host: process.env.DB_HOST,
-    port: Number(process.env.DB_PORT || 4000),
-    user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    ssl: {
-      minVersion: 'TLSv1.2',
-      rejectUnauthorized: true
-    }
-  });
+const pool = mysql.createPool({
+  host: process.env.DB_HOST,
+  port: Number(process.env.DB_PORT || 4000),
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME,
+  ssl: { rejectUnauthorized: true },
+  waitForConnections: true,
+  connectionLimit: 5
+});
 
-  const [dbs] = await conn.query('SHOW DATABASES');
-  const dbNames = dbs.map(d => Object.values(d)[0]);
-  const targetDb = [process.env.DB_NAME, 'db_dukcapil2', 'dukcapil_db'].find(
-    name => name && dbNames.includes(name)
-  ) || process.env.DB_NAME || 'db_dukcapil2';
+module.exports = async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
 
-  await conn.changeUser({ database: targetDb });
-  return conn;
-}
-
-export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-
-  let conn;
   try {
-    conn = await getConnection();
-
-    // ==================== GET: AMBIL SEMUA DATA DASHBOARD & DQL ====================
     if (req.method === 'GET') {
-      const [layanan] = await conn.query(
-        'SELECT * FROM jenis_layanan ORDER BY id_layanan ASC'
-      );
+      const [penduduk] = await pool.query('SELECT nik, no_kk, nama_lengkap, tgl_lahir FROM penduduk ORDER BY nama_lengkap ASC');
+      const [layanan] = await pool.query('SELECT * FROM jenis_layanan ORDER BY id_layanan ASC');
+      const [petugas] = await pool.query('SELECT * FROM petugas_verifikator ORDER BY id_petugas ASC');
+      const [berkas] = await pool.query('SELECT * FROM berkas_syarat ORDER BY id_berkas ASC');
 
-      const [petugas] = await conn.query(
-        'SELECT * FROM petugas_verifikator ORDER BY id_petugas ASC'
-      );
-
-      let penduduk = [];
-      try {
-        const [rowsPdk] = await conn.query(`
-          SELECT p.*, kk.alamat
-          FROM penduduk p
-          LEFT JOIN kartu_keluarga kk ON p.no_kk = kk.no_kk
-          ORDER BY p.nama_lengkap ASC
-        `);
-        penduduk = rowsPdk;
-      } catch (_) {
-        const [rowsPdkSimple] = await conn.query(
-          'SELECT * FROM penduduk ORDER BY nama_lengkap ASC'
-        );
-        penduduk = rowsPdkSimple;
-      }
-
-      // Query Permohonan menggunakan kolom asli: nik_pemohon, tgl_pengajuan, tgl_selesai
-      const [permohonan] = await conn.query(`
-        SELECT 
-          p.id_permohonan,
-          p.nik_pemohon AS nik,
-          pd.nama_lengkap,
-          p.id_layanan,
-          jl.nama_layanan,
-          p.id_petugas,
-          pv.nama_petugas,
-          p.tgl_pengajuan AS tanggal_pengajuan,
-          p.tgl_selesai AS tanggal_selesai,
-          p.status_permohonan,
-          p.catatan_verifikasi AS keterangan
+      const [permohonan] = await pool.query(`
+        SELECT p.*, pd.nama_lengkap, jl.nama_layanan, pv.nama_petugas
         FROM permohonan p
-        LEFT JOIN penduduk pd ON p.nik_pemohon = pd.nik
-        LEFT JOIN jenis_layanan jl ON p.id_layanan = jl.id_layanan
-        LEFT JOIN petugas_verifikator pv ON p.id_petugas = pv.id_petugas
-        ORDER BY p.tgl_pengajuan DESC, p.id_permohonan DESC
+        JOIN penduduk pd ON p.nik_pemohon = pd.nik
+        JOIN jenis_layanan jl ON p.id_layanan = jl.id_layanan
+        JOIN petugas_verifikator pv ON p.id_petugas = pv.id_petugas
+        ORDER BY p.tgl_pengajuan DESC
       `);
 
-      // Query Dokumen Terbit menggunakan kolom asli: id_dokumen_terbit, nomor_dokumen_resmi, tgl_terbit
-      let dokumen_terbit = [];
-      try {
-        const [rowsDok] = await conn.query(`
-          SELECT 
-            dt.id_dokumen_terbit AS id_dokumen,
-            dt.id_permohonan,
-            dt.nik_pemilik AS nik,
-            pd.nama_lengkap,
-            jl.nama_layanan,
-            dt.nomor_dokumen_resmi AS nomor_dokumen,
-            dt.tgl_terbit AS tanggal_terbit,
-            dt.masa_berlaku
-          FROM dokumen_terbit dt
-          LEFT JOIN permohonan p ON dt.id_permohonan = p.id_permohonan
-          LEFT JOIN penduduk pd ON dt.nik_pemilik = pd.nik
-          LEFT JOIN jenis_layanan jl ON p.id_layanan = jl.id_layanan
-          ORDER BY dt.tgl_terbit DESC, dt.id_dokumen_terbit DESC
-        `);
-        dokumen_terbit = rowsDok;
-      } catch (_) {
-        dokumen_terbit = [];
-      }
+      const [dql1] = await pool.query(`
+        SELECT p.id_permohonan, p.nik_pemohon, pd.nama_lengkap AS nama_pemohon, jl.nama_layanan,
+               p.tgl_pengajuan, dbp.id_detail_berkas, bs.nama_berkas AS berkas_belum_lengkap
+        FROM permohonan p
+        JOIN penduduk pd ON p.nik_pemohon = pd.nik
+        JOIN jenis_layanan jl ON p.id_layanan = jl.id_layanan
+        LEFT JOIN detail_berkas_permohonan dbp ON p.id_permohonan = dbp.id_permohonan
+        LEFT JOIN berkas_syarat bs ON dbp.id_berkas = bs.id_berkas
+        WHERE dbp.id_detail_berkas IS NULL OR dbp.file_unggah IS NULL
+        ORDER BY p.tgl_pengajuan ASC
+      `);
 
-      // DQL 1: Daftar Permohonan Layanan dengan Berkas Syarat Belum Lengkap (LEFT JOIN)
-      let dql1 = [];
-      try {
-        const [rowsDql1] = await conn.query(`
-          SELECT 
-            p.id_permohonan,
-            p.nik_pemohon AS nik,
-            pd.nama_lengkap,
-            jl.nama_layanan,
-            p.tgl_pengajuan AS tanggal_pengajuan,
-            dbp.id_detail_berkas,
-            COALESCE(bs.nama_berkas, 'Belum ada berkas') AS berkas_belum_lengkap
-          FROM permohonan p
-          JOIN penduduk pd ON p.nik_pemohon = pd.nik
-          JOIN jenis_layanan jl ON p.id_layanan = jl.id_layanan
-          LEFT JOIN detail_berkas_permohonan dbp ON p.id_permohonan = dbp.id_permohonan
-          LEFT JOIN berkas_syarat bs ON dbp.id_berkas = bs.id_berkas
-          WHERE dbp.id_detail_berkas IS NULL OR dbp.file_unggah IS NULL
-          ORDER BY p.tgl_pengajuan ASC, p.id_permohonan ASC
-        `);
-        dql1 = rowsDql1;
-      } catch (_) {
-        dql1 = [];
-      }
+      const [dql2] = await pool.query(`
+        SELECT pv.id_petugas, pv.nama_petugas, pv.nip,
+               COUNT(p.id_permohonan) AS total_permohonan_selesai,
+               ROUND(AVG(TIMESTAMPDIFF(HOUR, p.tgl_pengajuan, p.tgl_selesai)), 2) AS rata_rata_durasi_jam,
+               ROUND(AVG(TIMESTAMPDIFF(HOUR, p.tgl_pengajuan, p.tgl_selesai)) / 24, 2) AS rata_rata_durasi_hari
+        FROM petugas_verifikator pv
+        LEFT JOIN permohonan p ON pv.id_petugas = p.id_petugas AND p.tgl_selesai IS NOT NULL
+        GROUP BY pv.id_petugas, pv.nama_petugas, pv.nip
+        ORDER BY rata_rata_durasi_jam ASC
+      `);
 
-      // DQL 2: Rata-Rata Durasi Waktu Penyelesaian Layanan per Petugas Verifikator (AVG & TIMESTAMPDIFF)
-      let dql2 = [];
-      try {
-        const [rowsDql2] = await conn.query(`
-          SELECT 
-            pv.id_petugas,
-            pv.nama_petugas,
-            pv.nip,
-            COUNT(p.id_permohonan) AS permohonan_selesai,
-            ROUND(AVG(TIMESTAMPDIFF(HOUR, p.tgl_pengajuan, p.tgl_selesai)), 2) AS rata_rata_jam,
-            ROUND(AVG(TIMESTAMPDIFF(HOUR, p.tgl_pengajuan, p.tgl_selesai)) / 24, 2) AS rata_rata_hari
-          FROM petugas_verifikator pv
-          LEFT JOIN permohonan p 
-            ON pv.id_petugas = p.id_petugas 
-            AND p.tgl_selesai IS NOT NULL
-          GROUP BY pv.id_petugas, pv.nama_petugas, pv.nip
-          ORDER BY permohonan_selesai ASC, rata_rata_jam ASC
-        `);
-        dql2 = rowsDql2;
-      } catch (_) {
-        dql2 = [];
-      }
-
-      return res.status(200).json({
-        success: true,
-        layanan,
-        petugas,
-        penduduk,
-        permohonan,
-        dokumen_terbit,
-        dql1,
-        dql2
-      });
+      return res.status(200).json({ penduduk, layanan, petugas, berkas, permohonan, dql1, dql2 });
     }
 
-    // ==================== POST: LOGIN, AKTIVASI & OPERASI CRUD ====================
     if (req.method === 'POST') {
-      const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-      const { action } = body;
+      const { action, payload } = req.body;
 
-      // 1. LOGIN PORTAL
       if (action === 'login') {
-        const identitas = (body.identitas || '').trim();
-        const password = (body.password || '').trim();
-
-        if (!identitas || !password) {
-          return res.status(400).json({ success: false, message: 'NIK / ID Petugas dan kata sandi wajib diisi.' });
+        const { identifier, password } = payload;
+        if (!password || password.length < 4) {
+          return res.status(400).json({ error: 'Kata sandi minimal 4 karakter.' });
         }
-
-        const [petugasRows] = await conn.query(
-          'SELECT * FROM petugas_verifikator WHERE id_petugas = ? OR nip = ? LIMIT 1',
-          [identitas, identitas]
-        );
-
-        if (petugasRows.length > 0) {
-          const ptg = petugasRows[0];
-          if (password.length < 4) {
-            return res.status(401).json({ success: false, message: 'Kata sandi minimal 4 karakter.' });
-          }
-          return res.status(200).json({
-            success: true,
-            user: {
-              id: ptg.id_petugas,
-              nama: ptg.nama_petugas,
-              nip: ptg.nip,
-              role: 'petugas'
-            }
-          });
+        const [ptgRows] = await pool.query('SELECT * FROM petugas_verifikator WHERE id_petugas = ? OR nip = ? LIMIT 1', [identifier, identifier]);
+        if (ptgRows.length > 0) {
+          const p = ptgRows[0];
+          return res.status(200).json({ user: { role: 'petugas', id: p.id_petugas, nama: p.nama_petugas, nip: p.nip } });
         }
-
-        const [wargaRows] = await conn.query(
-          'SELECT * FROM penduduk WHERE nik = ? LIMIT 1',
-          [identitas]
-        );
-
-        if (wargaRows.length > 0) {
-          const wrg = wargaRows[0];
-          if (password.length < 4) {
-            return res.status(401).json({ success: false, message: 'Kata sandi minimal 4 karakter.' });
-          }
-          return res.status(200).json({
-            success: true,
-            user: {
-              id: wrg.nik,
-              nama: wrg.nama_lengkap,
-              no_kk: wrg.no_kk,
-              role: 'warga'
-            }
-          });
+        const [wrgRows] = await pool.query('SELECT * FROM penduduk WHERE nik = ? LIMIT 1', [identifier]);
+        if (wrgRows.length > 0) {
+          const w = wrgRows[0];
+          return res.status(200).json({ user: { role: 'warga', nik: w.nik, no_kk: w.no_kk, nama: w.nama_lengkap } });
         }
-
-        return res.status(404).json({
-          success: false,
-          message: 'NIK atau NIP/ID Petugas tidak terdaftar.'
-        });
+        return res.status(404).json({ error: 'NIK atau NIP/ID Petugas tidak terdaftar.' });
       }
 
-      // 2. AKTIVASI / BUAT AKUN WARGA
-      if (action === 'aktivasi') {
-        const { nik, no_kk, nama_lengkap, tanggal_lahir } = body;
-        let query = 'SELECT * FROM penduduk WHERE nik = ?';
-        const params = [nik];
-
-        if (no_kk) {
-          query += ' AND no_kk = ?';
-          params.push(no_kk);
+      if (action === 'register') {
+        const { nik, no_kk, nama, tgl_lahir } = payload;
+        const [rows] = await pool.query(
+          'SELECT * FROM penduduk WHERE nik = ? AND no_kk = ? AND LOWER(nama_lengkap) = LOWER(?) AND tgl_lahir = ? LIMIT 1',
+          [nik, no_kk, nama, tgl_lahir]
+        );
+        if (rows.length > 0) {
+          const w = rows[0];
+          return res.status(200).json({ user: { role: 'warga', nik: w.nik, no_kk: w.no_kk, nama: w.nama_lengkap } });
         }
-        if (nama_lengkap) {
-          query += ' AND LOWER(nama_lengkap) = LOWER(?)';
-          params.push(nama_lengkap);
-        }
-        if (tanggal_lahir) {
-          query += ' AND tgl_lahir = ?';
-          params.push(tanggal_lahir);
-        }
-        query += ' LIMIT 1';
-
-        const [wargaRows] = await conn.query(query, params);
-        if (wargaRows.length === 0) {
-          return res.status(404).json({
-            success: false,
-            message: 'Data kependudukan tidak sesuai. Periksa kembali NIK, No. KK, Nama, dan Tanggal Lahir.'
-          });
-        }
-
-        return res.status(200).json({ success: true, message: 'Akun warga berhasil divalidasi.' });
+        return res.status(400).json({ error: 'Data kependudukan tidak sesuai.' });
       }
 
-      // 3. TAMBAH PERMOHONAN LAYANAN BARU
-      if (action === 'tambah_permohonan') {
-        const { nik, id_layanan, keterangan } = body;
+      if (action === 'create') {
+        const { nik_pemohon, id_layanan, id_petugas, id_berkas } = payload;
+        const [[{ max_id }]] = await pool.query('SELECT COALESCE(MAX(CAST(SUBSTRING(id_permohonan, 5) AS UNSIGNED)), 0) AS max_id FROM permohonan');
+        const newPrm = 'PRM-' + String(Number(max_id) + 1).padStart(3, '0');
 
-        const [maxPrm] = await conn.query(
-          'SELECT MAX(CAST(SUBSTRING(id_permohonan, 5) AS UNSIGNED)) AS max_id FROM permohonan'
-        );
-        const nextNum = Number(maxPrm[0]?.max_id || 15) + 1;
-        const newPrm = `PRM-${String(nextNum).padStart(3, '0')}`;
-
-        await conn.query(
+        await pool.query(
           `INSERT INTO permohonan (id_permohonan, nik_pemohon, id_layanan, id_petugas, tgl_pengajuan, tgl_selesai, status_permohonan, catatan_verifikasi)
-           VALUES (?, ?, ?, 'PTG-01', NOW(), NULL, 'Menunggu Berkas', ?)`,
-          [newPrm, nik, id_layanan, keterangan || 'Menunggu unggahan berkas persyaratan']
+           VALUES (?, ?, ?, ?, NOW(), NULL, 'Menunggu Berkas', 'Menunggu unggahan berkas persyaratan')`,
+          [newPrm, nik_pemohon, id_layanan, id_petugas || 'PTG-01']
         );
 
-        // Tambahkan entri syarat berkas default agar masuk antrean kelengkapan
-        try {
-          const [maxDtl] = await conn.query(
-            'SELECT MAX(CAST(SUBSTRING(id_detail_berkas, 5) AS UNSIGNED)) AS max_id FROM detail_berkas_permohonan'
-          );
-          const nextDtl = Number(maxDtl[0]?.max_id || 0) + 1;
-          const newDtl = `DTL-${String(nextDtl).padStart(3, '0')}`;
-          const [brks] = await conn.query('SELECT id_berkas FROM berkas_syarat ORDER BY id_berkas ASC LIMIT 1');
-          if (brks.length > 0) {
-            await conn.query(
-              `INSERT INTO detail_berkas_permohonan (id_detail_berkas, id_permohonan, id_berkas, file_unggah, status_berkas, tgl_unggah)
-               VALUES (?, ?, ?, NULL, 'Belum Diunggah', NULL)`,
-              [newDtl, newPrm, brks[0].id_berkas]
-            );
-          }
-        } catch (_) {}
+        const [[{ max_dtl }]] = await pool.query('SELECT COALESCE(MAX(CAST(SUBSTRING(id_detail_berkas, 5) AS UNSIGNED)), 0) AS max_dtl FROM detail_berkas_permohonan');
+        const newDtl = 'DTL-' + String(Number(max_dtl) + 1).padStart(3, '0');
 
-        return res.status(200).json({ success: true, id_permohonan: newPrm });
+        await pool.query(
+          `INSERT INTO detail_berkas_permohonan (id_detail_berkas, id_permohonan, id_berkas, file_unggah, status_berkas, tgl_unggah)
+           VALUES (?, ?, ?, NULL, 'Belum Diunggah', NULL)`,
+          [newDtl, newPrm, id_berkas]
+        );
+
+        return res.status(200).json({ message: `Permohonan ${newPrm} berhasil diajukan.` });
       }
 
-      // 4. VERIFIKASI / SETUJUI PERMOHONAN & TERBITKAN DOKUMEN
-      if (action === 'verifikasi') {
-        const { id_permohonan, status_permohonan, id_petugas } = body;
+      if (action === 'upload') {
+        const { id_detail_berkas, id_permohonan, role } = payload;
+        const fileName = `Berkas_${id_permohonan}_${id_detail_berkas}.pdf`;
+        const statusB = role === 'petugas' ? 'Valid' : 'Menunggu Verifikasi';
 
-        await conn.query(
+        await pool.query(
+          'UPDATE detail_berkas_permohonan SET file_unggah = ?, status_berkas = ?, tgl_unggah = NOW() WHERE id_detail_berkas = ?',
+          [fileName, statusB, id_detail_berkas]
+        );
+        await pool.query(
+          "UPDATE permohonan SET catatan_verifikasi = 'Berkas telah diunggah, siap diverifikasi' WHERE id_permohonan = ? AND status_permohonan != 'Disetujui'",
+          [id_permohonan]
+        );
+        return res.status(200).json({ message: 'Berkas persyaratan berhasil diunggah.' });
+      }
+
+      if (action === 'approve') {
+        const { id_permohonan } = payload;
+        await pool.query(
           `UPDATE detail_berkas_permohonan
            SET file_unggah = COALESCE(file_unggah, CONCAT('Dokumen_', ?, '.pdf')),
                status_berkas = 'Valid',
@@ -308,90 +139,41 @@ export default async function handler(req, res) {
            WHERE id_permohonan = ?`,
           [id_permohonan, id_permohonan]
         );
-
-        await conn.query(
+        await pool.query(
           `UPDATE permohonan
-           SET status_permohonan = ?,
-               id_petugas = COALESCE(?, id_petugas),
-               tgl_selesai = NOW(),
-               catatan_verifikasi = 'Berkas lengkap & dokumen resmi diterbitkan'
+           SET status_permohonan = 'Disetujui', tgl_selesai = NOW(), catatan_verifikasi = 'Berkas lengkap & dokumen resmi diterbitkan'
            WHERE id_permohonan = ?`,
-          [status_permohonan || 'Disetujui', id_petugas || 'PTG-01', id_permohonan]
-        );
-
-        // Terbitkan ke tabel dokumen_terbit jika belum ada
-        const [cekTrb] = await conn.query(
-          'SELECT id_dokumen_terbit FROM dokumen_terbit WHERE id_permohonan = ?',
           [id_permohonan]
         );
-        if (cekTrb.length === 0) {
-          const [prmRows] = await conn.query(
-            'SELECT nik_pemohon FROM permohonan WHERE id_permohonan = ?',
-            [id_permohonan]
+
+        const [existing] = await pool.query('SELECT * FROM dokumen_terbit WHERE id_permohonan = ?', [id_permohonan]);
+        if (existing.length === 0) {
+          const [[prm]] = await pool.query('SELECT * FROM permohonan WHERE id_permohonan = ?', [id_permohonan]);
+          const [[{ max_trb }]] = await pool.query('SELECT COALESCE(MAX(CAST(SUBSTRING(id_dokumen_terbit, 5) AS UNSIGNED)), 0) AS max_trb FROM dokumen_terbit');
+          const nextTrb = Number(max_trb) + 1;
+          const newTrb = 'TRB-' + String(nextTrb).padStart(3, '0');
+          const noDok = `DOK-${prm.nik_pemohon.slice(0, 4)}-2026-${String(nextTrb).padStart(3, '0')}`;
+
+          await pool.query(
+            `INSERT INTO dokumen_terbit (id_dokumen_terbit, id_permohonan, nik_pemilik, nomor_dokumen_resmi, tgl_terbit, masa_berlaku)
+             VALUES (?, ?, ?, ?, CURDATE(), 'Seumur Hidup')`,
+            [newTrb, id_permohonan, prm.nik_pemohon, noDok]
           );
-          if (prmRows.length > 0) {
-            const nikPemilik = prmRows[0].nik_pemohon;
-            const kodeWil = String(nikPemilik).slice(0, 4);
-            const [maxTrb] = await conn.query(
-              'SELECT MAX(CAST(SUBSTRING(id_dokumen_terbit, 5) AS UNSIGNED)) AS max_id FROM dokumen_terbit'
-            );
-            const nextTrb = Number(maxTrb[0]?.max_id || 0) + 1;
-            const newTrb = `TRB-${String(nextTrb).padStart(3, '0')}`;
-            const noDok = `DOK-${kodeWil}-2026-${String(nextTrb).padStart(3, '0')}`;
-
-            await conn.query(
-              `INSERT INTO dokumen_terbit (id_dokumen_terbit, id_permohonan, nik_pemilik, nomor_dokumen_resmi, tgl_terbit, masa_berlaku)
-               VALUES (?, ?, ?, ?, CURDATE(), 'Seumur Hidup')`,
-              [newTrb, id_permohonan, nikPemilik, noDok]
-            );
-          }
         }
-
-        return res.status(200).json({ success: true });
+        return res.status(200).json({ message: `Permohonan ${id_permohonan} disetujui dan dokumen resmi diterbitkan.` });
       }
 
-      // 5. UNGGAH BERKAS SYARAT (DQL 1)
-      if (action === 'unggah_berkas') {
-        const { id_permohonan, nama_file } = body;
-        const fileFinal = nama_file || `Berkas_${id_permohonan}.pdf`;
-
-        await conn.query(
-          `UPDATE detail_berkas_permohonan
-           SET file_unggah = ?, status_berkas = 'Valid', tgl_unggah = NOW()
-           WHERE id_permohonan = ?`,
-          [fileFinal, id_permohonan]
-        );
-
-        await conn.query(
-          `UPDATE permohonan
-           SET catatan_verifikasi = 'Berkas telah diunggah, siap diverifikasi'
-           WHERE id_permohonan = ? AND status_permohonan != 'Disetujui'`,
-          [id_permohonan]
-        );
-
-        return res.status(200).json({ success: true });
+      if (action === 'delete') {
+        const { id_permohonan } = payload;
+        await pool.query('DELETE FROM dokumen_terbit WHERE id_permohonan = ?', [id_permohonan]);
+        await pool.query('DELETE FROM detail_berkas_permohonan WHERE id_permohonan = ?', [id_permohonan]);
+        await pool.query('DELETE FROM permohonan WHERE id_permohonan = ?', [id_permohonan]);
+        return res.status(200).json({ message: `Permohonan ${id_permohonan} berhasil dihapus.` });
       }
-
-      // 6. HAPUS PERMOHONAN
-      if (action === 'hapus_permohonan') {
-        const { id_permohonan } = body;
-        await conn.query('DELETE FROM dokumen_terbit WHERE id_permohonan = ?', [id_permohonan]);
-        await conn.query('DELETE FROM detail_berkas_permohonan WHERE id_permohonan = ?', [id_permohonan]);
-        await conn.query('DELETE FROM permohonan WHERE id_permohonan = ?', [id_permohonan]);
-        return res.status(200).json({ success: true });
-      }
-
-      return res.status(400).json({ success: false, message: 'Aksi tidak dikenali.' });
     }
 
-    return res.status(405).json({ success: false, message: 'Method not allowed' });
+    return res.status(405).json({ error: 'Method tidak didukung' });
   } catch (err) {
-    console.error('API Dukcapil Error:', err);
-    return res.status(500).json({
-      success: false,
-      message: `Database Error: ${err.message}`
-    });
-  } finally {
-    if (conn) await conn.end();
+    return res.status(500).json({ error: err.message });
   }
-}
+};
