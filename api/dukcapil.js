@@ -20,6 +20,7 @@ module.exports = async (req, res) => {
       const [layanan] = await pool.query('SELECT * FROM jenis_layanan ORDER BY id_layanan ASC');
       const [petugas] = await pool.query('SELECT * FROM petugas_verifikator ORDER BY id_petugas ASC');
       const [berkas] = await pool.query('SELECT * FROM berkas_syarat ORDER BY id_berkas ASC');
+      const [dokumen] = await pool.query('SELECT * FROM dokumen_terbit ORDER BY tgl_terbit DESC');
 
       const [permohonan] = await pool.query(`
         SELECT p.*, pd.nama_lengkap, jl.nama_layanan, pv.nama_petugas
@@ -53,7 +54,7 @@ module.exports = async (req, res) => {
         ORDER BY rata_rata_durasi_jam ASC
       `);
 
-      return res.status(200).json({ penduduk, layanan, petugas, berkas, permohonan, dql1, dql2 });
+      return res.status(200).json({ penduduk, layanan, petugas, berkas, dokumen, permohonan, dql1, dql2 });
     }
 
     if (req.method === 'POST') {
