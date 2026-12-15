@@ -6,12 +6,37 @@ async function getConnection() {
     port: Number(process.env.DB_PORT || 4000),
     user: process.env.DB_USER,
     password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME || 'db_dukcapil',
+    database: process.env.DB_NAME || 'dukcapil_db',
     ssl: {
       minVersion: 'TLSv1.2',
       rejectUnauthorized: true
     }
   });
+}
+
+// Deteksi otomatis nama tabel yang tersedia di database
+async function resolveTableNames(conn) {
+  const [rows] = await conn.query('SHOW TABLES');
+  const tables = rows.map(r => Object.values(r)[0]);
+
+  const tblPermohonan = tables.find(t => ['permohonan', 'permohonan_layanan'].includes(t.toLowerCase())) || 'permohonan';
+  const tblPenduduk = tables.find(t => ['penduduk', 'warga'].includes(t.toLowerCase())) || 'penduduk';
+  const tblKK = tables.find(t => ['kartu_keluarga', 'kk'].includes(t.toLowerCase())) || 'kartu_keluarga';
+  const tblLayanan = tables.find(t => ['jenis_layanan', 'layanan'].includes(t.toLowerCase())) || 'jenis_layanan';
+  const tblPetugas = tables.find(t => ['petugas_verifikator', 'petugas'].includes(t.toLowerCase())) || 'petugas_verifikator';
+  const tblBerkas = tables.find(t => ['berkas_syarat', 'berkas', 'syarat_permohonan'].includes(t.toLowerCase())) || null;
+  const tblDokumen = tables.find(t => ['dokumen_terbit', 'dokumen'].includes(t.toLowerCase())) || null;
+
+  return {
+    tables,
+    tblPermohonan,
+    tblPenduduk,
+    tblKK,
+    tblLayanan,
+    tblPetugas,
+    tblBerkas,
+    tblDokumen
+  };
 }
 
 export default async function handler(req, res) {
@@ -26,69 +51,89 @@ export default async function handler(req, res) {
   let conn;
   try {
     conn = await getConnection();
+    const {
+      tblPermohonan,
+      tblPenduduk,
+      tblKK,
+      tblLayanan,
+      tblPetugas,
+      tblBerkas,
+      tblDokumen
+    } = await resolveTableNames(conn);
 
     // ==================== GET: AMBIL SEMUA DATA DASHBOARD & DQL ====================
     if (req.method === 'GET') {
       const [layanan] = await conn.query(
-        'SELECT * FROM jenis_layanan ORDER BY id_layanan ASC'
+        `SELECT * FROM \`${tblLayanan}\` ORDER BY id_layanan ASC`
       );
 
       const [petugas] = await conn.query(
-        'SELECT id_petugas, nama_petugas, nip, jabatan FROM petugas_verifikator ORDER BY id_petugas ASC'
+        `SELECT * FROM \`${tblPetugas}\` ORDER BY id_petugas ASC`
       );
 
-      const [penduduk] = await conn.query(`
-        SELECT p.*, kk.alamat 
-        FROM penduduk p
-        LEFT JOIN kartu_keluarga kk ON p.no_kk = kk.no_kk
-        ORDER BY p.nama_lengkap ASC
-      `);
+      let penduduk = [];
+      try {
+        const [rowsPdk] = await conn.query(`
+          SELECT p.*, kk.alamat 
+          FROM \`${tblPenduduk}\` p
+          LEFT JOIN \`${tblKK}\` kk ON p.no_kk = kk.no_kk
+          ORDER BY p.nama_lengkap ASC
+        `);
+        penduduk = rowsPdk;
+      } catch (_) {
+        const [rowsPdkSimple] = await conn.query(`SELECT * FROM \`${tblPenduduk}\` ORDER BY nama_lengkap ASC`);
+        penduduk = rowsPdkSimple;
+      }
 
       const [permohonan] = await conn.query(`
         SELECT pr.*, p.nama_lengkap, jl.nama_layanan, pt.nama_petugas
-        FROM permohonan_layanan pr
-        LEFT JOIN penduduk p ON pr.nik = p.nik
-        LEFT JOIN jenis_layanan jl ON pr.id_layanan = jl.id_layanan
-        LEFT JOIN petugas_verifikator pt ON pr.id_petugas = pt.id_petugas
+        FROM \`${tblPermohonan}\` pr
+        LEFT JOIN \`${tblPenduduk}\` p ON pr.nik = p.nik
+        LEFT JOIN \`${tblLayanan}\` jl ON pr.id_layanan = jl.id_layanan
+        LEFT JOIN \`${tblPetugas}\` pt ON pr.id_petugas = pt.id_petugas
         ORDER BY pr.tanggal_pengajuan DESC, pr.id_permohonan DESC
       `);
 
       let dokumen_terbit = [];
-      try {
-        const [rowsDok] = await conn.query(`
-          SELECT dt.*, pr.nik, p.nama_lengkap, jl.nama_layanan
-          FROM dokumen_terbit dt
-          LEFT JOIN permohonan_layanan pr ON dt.id_permohonan = pr.id_permohonan
-          LEFT JOIN penduduk p ON pr.nik = p.nik
-          LEFT JOIN jenis_layanan jl ON pr.id_layanan = jl.id_layanan
-          ORDER BY dt.tanggal_terbit DESC
-        `);
-        dokumen_terbit = rowsDok;
-      } catch (_) {
-        dokumen_terbit = [];
+      if (tblDokumen) {
+        try {
+          const [rowsDok] = await conn.query(`
+            SELECT dt.*, pr.nik, p.nama_lengkap, jl.nama_layanan
+            FROM \`${tblDokumen}\` dt
+            LEFT JOIN \`${tblPermohonan}\` pr ON dt.id_permohonan = pr.id_permohonan
+            LEFT JOIN \`${tblPenduduk}\` p ON pr.nik = p.nik
+            LEFT JOIN \`${tblLayanan}\` jl ON pr.id_layanan = jl.id_layanan
+            ORDER BY dt.tanggal_terbit DESC
+          `);
+          dokumen_terbit = rowsDok;
+        } catch (_) {
+          dokumen_terbit = [];
+        }
       }
 
       // DQL 1: Daftar Permohonan Layanan dengan Berkas Syarat Belum Lengkap (LEFT JOIN)
       let dql1 = [];
-      try {
-        const [rowsDql1] = await conn.query(`
-          SELECT 
-            pr.id_permohonan,
-            pr.nik,
-            p.nama_lengkap,
-            jl.nama_layanan,
-            pr.tanggal_pengajuan,
-            COALESCE(bs.nama_berkas, 'Belum ada berkas') AS berkas_belum_lengkap
-          FROM permohonan_layanan pr
-          LEFT JOIN penduduk p ON pr.nik = p.nik
-          LEFT JOIN jenis_layanan jl ON pr.id_layanan = jl.id_layanan
-          LEFT JOIN berkas_syarat bs ON pr.id_permohonan = bs.id_permohonan
-          WHERE bs.id_berkas IS NULL OR bs.status_verifikasi != 'Lengkap'
-          ORDER BY pr.id_permohonan ASC
-        `);
-        dql1 = rowsDql1;
-      } catch (_) {
-        dql1 = [];
+      if (tblBerkas) {
+        try {
+          const [rowsDql1] = await conn.query(`
+            SELECT 
+              pr.id_permohonan,
+              pr.nik,
+              p.nama_lengkap,
+              jl.nama_layanan,
+              pr.tanggal_pengajuan,
+              COALESCE(bs.nama_berkas, 'Belum ada berkas') AS berkas_belum_lengkap
+            FROM \`${tblPermohonan}\` pr
+            LEFT JOIN \`${tblPenduduk}\` p ON pr.nik = p.nik
+            LEFT JOIN \`${tblLayanan}\` jl ON pr.id_layanan = jl.id_layanan
+            LEFT JOIN \`${tblBerkas}\` bs ON pr.id_permohonan = bs.id_permohonan
+            WHERE bs.id_berkas IS NULL OR bs.status_verifikasi != 'Lengkap'
+            ORDER BY pr.id_permohonan ASC
+          `);
+          dql1 = rowsDql1;
+        } catch (_) {
+          dql1 = [];
+        }
       }
 
       // DQL 2: Rata-Rata Durasi Waktu Penyelesaian Layanan per Petugas Verifikator (AVG & TIMESTAMPDIFF)
@@ -102,8 +147,8 @@ export default async function handler(req, res) {
             COUNT(pr.id_permohonan) AS permohonan_selesai,
             ROUND(AVG(TIMESTAMPDIFF(HOUR, pr.tanggal_pengajuan, pr.tanggal_selesai)), 2) AS rata_rata_jam,
             ROUND(AVG(TIMESTAMPDIFF(HOUR, pr.tanggal_pengajuan, pr.tanggal_selesai)) / 24, 2) AS rata_rata_hari
-          FROM petugas_verifikator pt
-          LEFT JOIN permohonan_layanan pr 
+          FROM \`${tblPetugas}\` pt
+          LEFT JOIN \`${tblPermohonan}\` pr 
             ON pt.id_petugas = pr.id_petugas 
             AND pr.status_permohonan IN ('Disetujui', 'Selesai')
             AND pr.tanggal_selesai IS NOT NULL
@@ -132,7 +177,7 @@ export default async function handler(req, res) {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
       const { action } = body;
 
-      // 1. LOGIN PORTAL (PETUGAS ATAU WARGA)
+      // 1. LOGIN PORTAL
       if (action === 'login') {
         const identitas = (body.identitas || '').trim();
         const password = (body.password || '').trim();
@@ -141,9 +186,8 @@ export default async function handler(req, res) {
           return res.status(400).json({ success: false, message: 'NIK / ID Petugas dan kata sandi wajib diisi.' });
         }
 
-        // Cek di tabel petugas_verifikator (berdasarkan id_petugas atau nip)
         const [petugasRows] = await conn.query(
-          'SELECT * FROM petugas_verifikator WHERE id_petugas = ? OR nip = ? LIMIT 1',
+          `SELECT * FROM \`${tblPetugas}\` WHERE id_petugas = ? OR nip = ? LIMIT 1`,
           [identitas, identitas]
         );
 
@@ -164,9 +208,8 @@ export default async function handler(req, res) {
           return res.status(401).json({ success: false, message: 'Kata sandi petugas tidak sesuai.' });
         }
 
-        // Cek di tabel penduduk (berdasarkan nik)
         const [wargaRows] = await conn.query(
-          'SELECT * FROM penduduk WHERE nik = ? LIMIT 1',
+          `SELECT * FROM \`${tblPenduduk}\` WHERE nik = ? LIMIT 1`,
           [identitas]
         );
 
@@ -188,22 +231,20 @@ export default async function handler(req, res) {
 
         return res.status(404).json({
           success: false,
-          message: `Identitas "${identitas}" tidak ditemukan di database petugas maupun penduduk.`
+          message: `Identitas "${identitas}" tidak ditemukan di database.`
         });
       }
 
       // 2. AKTIVASI / BUAT AKUN WARGA
       if (action === 'aktivasi') {
         const { nik, password } = body;
-        const [wargaRows] = await conn.query('SELECT * FROM penduduk WHERE nik = ? LIMIT 1', [nik]);
+        const [wargaRows] = await conn.query(`SELECT * FROM \`${tblPenduduk}\` WHERE nik = ? LIMIT 1`, [nik]);
         if (wargaRows.length === 0) {
           return res.status(404).json({ success: false, message: 'NIK tidak terdaftar pada basis data Dukcapil.' });
         }
         try {
-          await conn.query('UPDATE penduduk SET password = ? WHERE nik = ?', [password, nik]);
-        } catch (_) {
-          // Jika kolom password belum ada di tabel penduduk, tetap izinkan aktivasi
-        }
+          await conn.query(`UPDATE \`${tblPenduduk}\` SET password = ? WHERE nik = ?`, [password, nik]);
+        } catch (_) {}
         return res.status(200).json({ success: true, message: 'Akun warga berhasil diaktivasi.' });
       }
 
@@ -211,7 +252,7 @@ export default async function handler(req, res) {
       if (action === 'tambah_permohonan') {
         const { nik, id_layanan, keterangan } = body;
         const [lastRows] = await conn.query(
-          'SELECT id_permohonan FROM permohonan_layanan ORDER BY id_permohonan DESC LIMIT 1'
+          `SELECT id_permohonan FROM \`${tblPermohonan}\` ORDER BY id_permohonan DESC LIMIT 1`
         );
         let nextNum = 16;
         if (lastRows.length > 0) {
@@ -221,7 +262,7 @@ export default async function handler(req, res) {
         const newId = `PRM-${String(nextNum).padStart(3, '0')}`;
 
         await conn.query(
-          `INSERT INTO permohonan_layanan (id_permohonan, nik, id_layanan, tanggal_pengajuan, status_permohonan, keterangan)
+          `INSERT INTO \`${tblPermohonan}\` (id_permohonan, nik, id_layanan, tanggal_pengajuan, status_permohonan, keterangan)
            VALUES (?, ?, ?, NOW(), 'Menunggu Verifikasi', ?)`,
           [newId, nik, id_layanan, keterangan || 'Pengajuan layanan daring']
         );
@@ -232,7 +273,7 @@ export default async function handler(req, res) {
       if (action === 'verifikasi') {
         const { id_permohonan, status_permohonan, id_petugas } = body;
         await conn.query(
-          `UPDATE permohonan_layanan 
+          `UPDATE \`${tblPermohonan}\` 
            SET status_permohonan = ?, id_petugas = ?, tanggal_selesai = NOW()
            WHERE id_permohonan = ?`,
           [status_permohonan || 'Disetujui', id_petugas || 'PTG-01', id_permohonan]
@@ -241,10 +282,10 @@ export default async function handler(req, res) {
       }
 
       // 5. UNGGAH BERKAS SYARAT (DQL 1)
-      if (action === 'unggah_berkas') {
+      if (action === 'unggah_berkas' && tblBerkas) {
         const { id_permohonan, nama_file } = body;
         await conn.query(
-          `UPDATE berkas_syarat 
+          `UPDATE \`${tblBerkas}\` 
            SET status_verifikasi = 'Lengkap', nama_file = ?
            WHERE id_permohonan = ?`,
           [nama_file || 'berkas_terunggah.pdf', id_permohonan]
@@ -255,11 +296,13 @@ export default async function handler(req, res) {
       // 6. HAPUS PERMOHONAN
       if (action === 'hapus_permohonan') {
         const { id_permohonan } = body;
-        try {
-          await conn.query('DELETE FROM berkas_syarat WHERE id_permohonan = ?', [id_permohonan]);
-          await conn.query('DELETE FROM dokumen_terbit WHERE id_permohonan = ?', [id_permohonan]);
-        } catch (_) {}
-        await conn.query('DELETE FROM permohonan_layanan WHERE id_permohonan = ?', [id_permohonan]);
+        if (tblBerkas) {
+          try { await conn.query(`DELETE FROM \`${tblBerkas}\` WHERE id_permohonan = ?`, [id_permohonan]); } catch (_) {}
+        }
+        if (tblDokumen) {
+          try { await conn.query(`DELETE FROM \`${tblDokumen}\` WHERE id_permohonan = ?`, [id_permohonan]); } catch (_) {}
+        }
+        await conn.query(`DELETE FROM \`${tblPermohonan}\` WHERE id_permohonan = ?`, [id_permohonan]);
         return res.status(200).json({ success: true });
       }
 
